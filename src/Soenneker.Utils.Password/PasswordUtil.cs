@@ -3,7 +3,6 @@ using System.Buffers;
 using System.Diagnostics.Contracts;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
-using Soenneker.Extensions.Spans.Chars;
 using Soenneker.Extensions.Spans.Generics;
 using Soenneker.Extensions.Spans.Bytes;
 
@@ -22,7 +21,6 @@ public static class PasswordUtil
 
     private static readonly SearchValues<char> _ambiguousChars = SearchValues.Create(AmbiguousChars);
 
-    private const int _stackAllocLength = 256;
     private const int _rngByteBufferSize = 128;
 
     /// <summary>Generates a secure random string using the specified character set.</summary>
@@ -101,22 +99,12 @@ public static class PasswordUtil
     public static string GetPasswordString(int length = 24, bool includeLowers = true, bool includeUppers = true, bool includeNumbers = true,
         bool includeSpecials = true, bool excludeAmbiguous = false)
     {
-        if (length > _stackAllocLength)
-        {
-            return string.Create(length, (includeLowers, includeUppers, includeNumbers, includeSpecials, excludeAmbiguous),
-                static (destination, state) => GetPassword(destination, state.includeLowers, state.includeUppers, state.includeNumbers,
-                    state.includeSpecials, state.excludeAmbiguous));
-        }
+        if (length <= 0)
+            throw new ArgumentException("Password length must be greater than 0.", nameof(length));
 
-        Span<char> buffer = length <= _stackAllocLength ? stackalloc char[length] : new char[length];
-
-        GetPassword(buffer, includeLowers, includeUppers, includeNumbers, includeSpecials, excludeAmbiguous);
-
-        var result = new string(buffer);
-
-        buffer.SecureZero();
-
-        return result;
+        return string.Create(length, (includeLowers, includeUppers, includeNumbers, includeSpecials, excludeAmbiguous),
+            static (destination, state) => GetPassword(destination, state.includeLowers, state.includeUppers, state.includeNumbers,
+                state.includeSpecials, state.excludeAmbiguous));
     }
 
     /// <summary>
@@ -176,84 +164,64 @@ public static class PasswordUtil
         if (length < setCount)
             throw new ArgumentException("Password length must be at least the number of selected character types to guarantee inclusion.");
 
-        var written = 0;
-
-        // Step 1: guarantee one from each set
-        if (!lowerSet.IsEmpty)
+        // All built-in alphabets together fit in a byte. Share one batch of random
+        // bytes across the required characters and the rest of the password.
+        Span<byte> random = stackalloc byte[_rngByteBufferSize];
+        int available = 0;
+        int written = 0;
+        try
         {
-            int idx = RandomNumberGenerator.GetInt32(lowerSet.Length);
-            destination[written++] = lowerSet[idx];
+            if (!lowerSet.IsEmpty)
+                destination[written++] = Pick(lowerSet, random, ref available);
+            if (!upperSet.IsEmpty)
+                destination[written++] = Pick(upperSet, random, ref available);
+            if (!numberSet.IsEmpty)
+                destination[written++] = Pick(numberSet, random, ref available);
+            if (!specialSet.IsEmpty)
+                destination[written++] = Pick(specialSet, random, ref available);
+
+            if (written < length)
+            {
+                Span<char> combined = stackalloc char[lowerSet.Length + upperSet.Length + numberSet.Length + specialSet.Length];
+                lowerSet.CopyTo(combined);
+                int offset = lowerSet.Length;
+                upperSet.CopyTo(combined[offset..]);
+                offset += upperSet.Length;
+                numberSet.CopyTo(combined[offset..]);
+                specialSet.CopyTo(combined[(offset + numberSet.Length)..]);
+
+                while (written < length)
+                    destination[written++] = Pick(combined, random, ref available);
+            }
+        }
+        finally
+        {
+            random.SecureZero();
         }
 
-        if (!upperSet.IsEmpty)
-        {
-            int idx = RandomNumberGenerator.GetInt32(upperSet.Length);
-            destination[written++] = upperSet[idx];
-        }
-
-        if (!numberSet.IsEmpty)
-        {
-            int idx = RandomNumberGenerator.GetInt32(numberSet.Length);
-            destination[written++] = numberSet[idx];
-        }
-
-        if (!specialSet.IsEmpty)
-        {
-            int idx = RandomNumberGenerator.GetInt32(specialSet.Length);
-            destination[written++] = specialSet[idx];
-        }
-
-        // Step 2: build a combined alphabet
-        var combinedLen = 0;
-
-        if (!lowerSet.IsEmpty)
-            combinedLen += lowerSet.Length;
-
-        if (!upperSet.IsEmpty)
-            combinedLen += upperSet.Length;
-
-        if (!numberSet.IsEmpty)
-            combinedLen += numberSet.Length;
-
-        if (!specialSet.IsEmpty)
-            combinedLen += specialSet.Length;
-
-        Span<char> combined = combinedLen <= _stackAllocLength ? stackalloc char[combinedLen] : new char[combinedLen];
-
-        var pos = 0;
-
-        if (!lowerSet.IsEmpty)
-        {
-            lowerSet.CopyTo(combined.Slice(pos, lowerSet.Length));
-            pos += lowerSet.Length;
-        }
-
-        if (!upperSet.IsEmpty)
-        {
-            upperSet.CopyTo(combined.Slice(pos, upperSet.Length));
-            pos += upperSet.Length;
-        }
-
-        if (!numberSet.IsEmpty)
-        {
-            numberSet.CopyTo(combined.Slice(pos, numberSet.Length));
-            pos += numberSet.Length;
-        }
-
-        if (!specialSet.IsEmpty)
-        {
-            specialSet.CopyTo(combined.Slice(pos, specialSet.Length));
-        }
-
-        using RandomNumberGenerator rng = RandomNumberGenerator.Create();
-
-        // Fill remainder from combined
-        FillWithSecureCharacters(destination[written..], combined, rng);
-
-        combined.SecureZero();
-
-        // Step 3: shuffle
         destination.SecureShuffle();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static char Pick(ReadOnlySpan<char> alphabet, Span<byte> random, ref int available)
+    {
+        if (alphabet.Length > 256)
+            return alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)];
+
+        // Reject the incomplete last group so each character has the same probability.
+        int limit = 256 / alphabet.Length * alphabet.Length;
+        while (true)
+        {
+            if (available == 0)
+            {
+                RandomNumberGenerator.Fill(random);
+                available = random.Length;
+            }
+
+            byte sample = random[--available];
+            if (sample < limit)
+                return alphabet[sample % alphabet.Length];
+        }
     }
 
     /// <summary>
