@@ -21,6 +21,10 @@ public static class PasswordUtil
 
     private static readonly SearchValues<char> _ambiguousChars = SearchValues.Create(AmbiguousChars);
 
+    private static readonly string _filteredLower = Filter(LowerChars);
+    private static readonly string _filteredUpper = Filter(UpperChars);
+    private static readonly string _filteredNumber = Filter(NumberChars);
+
     private const int _rngByteBufferSize = 128;
 
     /// <summary>Generates a secure random string using the specified character set.</summary>
@@ -119,16 +123,9 @@ public static class PasswordUtil
         if (length <= 0)
             throw new ArgumentException("Password length must be greater than 0.", nameof(length));
 
-        // Allocate buffers for filtered character sets (only needed for ambiguous filtering)
-        Span<char> lowerBuffer = stackalloc char[LowerChars.Length];
-        Span<char> upperBuffer = stackalloc char[UpperChars.Length];
-        Span<char> numberBuffer = stackalloc char[NumberChars.Length];
-
-        // Get the character sets as spans
-        ReadOnlySpan<char> lowerSet = includeLowers ? GetFilteredSet(LowerChars, excludeAmbiguous, lowerBuffer) : ReadOnlySpan<char>.Empty;
-        ReadOnlySpan<char> upperSet = includeUppers ? GetFilteredSet(UpperChars, excludeAmbiguous, upperBuffer) : ReadOnlySpan<char>.Empty;
-        ReadOnlySpan<char> numberSet = includeNumbers ? GetFilteredSet(NumberChars, excludeAmbiguous, numberBuffer) : ReadOnlySpan<char>.Empty;
-
+        ReadOnlySpan<char> lowerSet = !includeLowers ? [] : excludeAmbiguous ? _filteredLower : LowerChars;
+        ReadOnlySpan<char> upperSet = !includeUppers ? [] : excludeAmbiguous ? _filteredUpper : UpperChars;
+        ReadOnlySpan<char> numberSet = !includeNumbers ? [] : excludeAmbiguous ? _filteredNumber : NumberChars;
         ReadOnlySpan<char> specialSet = includeSpecials ? SpecialJsonSafe : ReadOnlySpan<char>.Empty;
 
         // Count active sets and validate
@@ -270,16 +267,9 @@ public static class PasswordUtil
             destination[i] = characters[RandomNumberGenerator.GetInt32(charCount)];
     }
 
-    /// <summary>
-    /// Returns either the original span or a filtered span in <paramref name="buffer"/> with ambiguous characters removed,
-    /// without allocating a new string.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ReadOnlySpan<char> GetFilteredSet(ReadOnlySpan<char> source, bool excludeAmbiguous, Span<char> buffer)
+    private static string Filter(ReadOnlySpan<char> source)
     {
-        if (!excludeAmbiguous)
-            return source;
-
+        Span<char> buffer = stackalloc char[source.Length];
         var written = 0;
 
         for (var i = 0; i < source.Length; i++)
@@ -290,7 +280,7 @@ public static class PasswordUtil
                 buffer[written++] = c;
         }
 
-        return buffer[..written];
+        return new string(buffer[..written]);
     }
 
     private readonly ref struct SecureCharacterState(ReadOnlySpan<char> characters, RandomNumberGenerator generator)
